@@ -4,7 +4,7 @@ import TegiCore
 
 extension WindowManager {
     func familyChanged() {
-        mode.sync()
+        mode.sync(familiesChanged: true)
         presentationCommitted(settled: !motion.isMoving)
     }
 

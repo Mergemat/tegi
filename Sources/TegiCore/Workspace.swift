@@ -157,11 +157,23 @@ public struct Workspace: Equatable {
         return (lo, max(lo, hi))
     }
 
+    /// Constant during a horizontal drag until the layout changes.
+    public struct ScrollGeometry {
+        let bounds: (lo: Double, hi: Double)
+        public let activeX: Double
+
+        public func offset(at position: Double) -> Double {
+            RubberBand(stiffness: 0.55, limit: 80).clamp(position, bounds.lo, bounds.hi) - activeX
+        }
+    }
+
+    func scrollGeometry(_ g: Geometry) -> ScrollGeometry {
+        ScrollGeometry(bounds: scrollBounds(g), activeX: columnX(active, g))
+    }
+
     mutating func scroll(to position: Double, _ g: Geometry) {
         guard !columns.isEmpty else { return }
-        let bounds = scrollBounds(g)
-        let band = RubberBand(stiffness: 0.55, limit: 80)
-        viewOffset = band.clamp(position, bounds.lo, bounds.hi) - columnX(active, g)
+        viewOffset = scrollGeometry(g).offset(at: position)
     }
 
     mutating func scrollWithinEnds(by dx: Double, _ g: Geometry) {

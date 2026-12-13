@@ -83,10 +83,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reloadConfig()
         let wm = WindowManager(config: config ?? .builtIn)
         wm.onChange = { [weak self] in
-            if let self { settingsModel.motionProblem = self.wm?.mode.problem }
-            self?.refresh()
-            self?.queueEvent()
+            guard let self else { return }
+            let problem = self.wm?.mode.problem
+            if settingsModel.motionProblem != problem { settingsModel.motionProblem = problem }
+            refresh()
+            queueEvent()
         }
+        wm.onScroll = { [weak self] in self?.queueEvent() }
         wm.onQuit = { [weak self] in self?.quit() }
         wm.onSettings = { [weak self] pane in self?.showSettings(pane) }
         wm.onHotkeyOverlay = { [weak self] in
@@ -223,7 +226,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func queueEvent() {
-        guard !streamQueued else { return }
+        // Building a state snapshot queries every window and serializes the entire layout.
+        guard !streamQueued, ipc?.hasSubscribers == true else { return }
         streamQueued = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -244,7 +248,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             workspace = mon.workspaces[mon.active].name ?? "\(mon.active + 1)"
         }
         let label = wm.paused ? "tegi ⏸" : workspace
-        status.button?.title = problems.isEmpty ? label : "\(label) ⚠︎"
+        let title = problems.isEmpty ? label : "\(label) ⚠︎"
+        if status.button?.title != title { status.button?.title = title }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

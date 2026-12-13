@@ -9,17 +9,28 @@ final class Compositor: NSObject {
     private var thread: Thread!
     private var link: CADisplayLink?
     // Under the lock: what to present.
-    private var world = World(monitors: [])
+    private var screens: [CGRect] = []
+    private var excluded: Set<CGWindowID> = []
+    private var appOwned: Set<CGWindowID> = []
     private var windows: [WindowID: CGWindowID] = [:]
     private var clips: [CGWindowID: CGRect] = [:]
-    private var flights: [WindowID: Flight] = [:]
+    private var plan = MotionPlan()
     private var moves: [CGWindowID: WindowServer.Presentation] = [:]
     private var shown: [WindowID: WindowServer.Presentation] = [:]
     private var lastFrame: CFTimeInterval?
     private var presented = 0, missed = 0
+    private var running = false
     private var notifying = false
     private var committedIdle = true
-    var onCommit: (Bool) -> Void = { _ in }
+    private var committedTime: CFTimeInterval = 0
+    var onCommit: (CFTimeInterval, Bool) -> Void = { _, _ in }
+    var hasDisplayLink: Bool { link != nil }
+
+    // Main thread only. The compositor can keep presenting the previous complete plan
+    // while Accessibility and layout prepare the next one.
+    private var staging = false
+    private var staged: [WindowID: WindowServer.Presentation] = [:]
+    private var stagedPlan: MotionPlan?
     /// Frames presented while something moved, and how many came a vsync or more late.
     var frames: (presented: Int, missed: Int) { lock.withLock { (presented, missed) } }
 
@@ -38,7 +49,9 @@ final class Compositor: NSObject {
         thread.start()
         started.wait()
         // NSScreen belongs to the main thread; the link it makes can tick on any run loop.
-        guard let link = NSScreen.main?.displayLink(target: self, selector: #selector(step)) else { return }
+        guard let screen = NSScreen.main else { return }
+        let link = screen.displayLink(target: self, selector: #selector(step))
+        link.preferRefreshRate(of: screen)
         link.isPaused = true
         self.link = link
         perform(#selector(attach), on: thread, with: nil, waitUntilDone: true)
@@ -48,43 +61,73 @@ final class Compositor: NSObject {
 
     // MARK: Main thread
 
-    func update(world: World, windows: [WindowID: CGWindowID], excluded: Set<CGWindowID> = [], clips: [CGWindowID: CGRect] = [:], appOwned: Set<CGWindowID> = []) {
+    func update(world: World, windows: [WindowID: CGWindowID], excluded: Set<CGWindowID> = [],
+                clips: [CGWindowID: CGRect] = [:], appOwned: Set<CGWindowID> = [], familiesChanged: Bool = false) {
+        let screens = world.monitors.map(\.screen)
         lock.withLock {
-            server.manage(Set(windows.values), excluding: excluded, clips: clips, appOwned: appOwned)
-            let removed = Set(self.windows.keys).subtracting(windows.keys)
-            for id in removed { shown[id] = nil; flights[id] = nil }
-            moves = moves.filter { windows.values.contains($0.key) }
+            self.screens = screens
+            // A horizontal scroll only changes the strip. Reacquiring every window here
+            // would block both threads on a synchronous transaction for every input sample.
+            guard familiesChanged || windows != self.windows || excluded != self.excluded ||
+                  clips != self.clips || appOwned != self.appOwned else { return }
+            let managed = Set(windows.values)
+            server.manage(managed, excluding: excluded, clips: clips, appOwned: appOwned)
+            for (id, window) in self.windows where windows[id] != window { shown[id] = nil; plan.flights[id] = nil }
+            moves = moves.filter { managed.contains($0.key) }
             for window in moves.keys { moves[window]?.clip = clips[window] }
-            self.world = world
             self.windows = windows
             self.clips = clips
+            self.excluded = excluded
+            self.appOwned = appOwned
         }
     }
 
-    /// The flights to present. Springs are pure, so this thread and the main one agree on every frame.
-    func fly(_ flights: [WindowID: Flight]) {
-        lock.withLock { self.flights = flights }
-        wake()
+    func batch(_ updates: () -> Void) {
+        guard !staging else { return updates() }
+        staging = true
+        updates()
+        staging = false
+        flush()
     }
 
-    /// An explicit clip separates an inactive workspace from a window just beyond its display's edge.
+    func fly(_ plan: MotionPlan) {
+        stagedPlan = plan
+        if !staging { flush() }
+    }
+
     func place(_ id: WindowID, frame: CGRect, clip: CGRect?) {
-        lock.withLock {
-            guard let window = windows[id] else { return }
-            clips[window] = clip
-            let presentation = WindowServer.Presentation(frame: frame, clip: clip)
-            shown[id] = presentation
-            moves[window] = presentation
+        staged[id] = WindowServer.Presentation(frame: frame, clip: clip)
+        if !staging { flush() }
+    }
+
+    private func flush() {
+        let wakeLink = lock.withLock {
+            if let stagedPlan { plan = stagedPlan }
+            for (id, presentation) in staged {
+                guard let window = windows[id], shown[id] != presentation else { continue }
+                clips[window] = presentation.clip
+                shown[id] = presentation
+                moves[window] = presentation
+            }
+            // One wake per idle-to-moving transition, even if many retargets
+            // arrive before the compositor thread gets to its run loop.
+            guard !running, !moves.isEmpty || !plan.flights.isEmpty else { return false }
+            running = true
+            return true
         }
-        wake()
+        staged.removeAll(keepingCapacity: true)
+        stagedPlan = nil
+        if wakeLink { wake() }
     }
 
     func endAll() {
         lock.withLock {
-            flights = [:]
+            plan = MotionPlan()
             moves = [:]
             shown = [:]
             clips = [:]
+            windows = [:]
+            lastFrame = nil
             server.releaseAll()
         }
     }
@@ -92,7 +135,7 @@ final class Compositor: NSObject {
     func release(_ id: WindowID) {
         lock.withLock {
             shown[id] = nil
-            flights[id] = nil
+            plan.flights[id] = nil
             if let window = windows.removeValue(forKey: id) {
                 clips[window] = nil
                 moves[window] = nil
@@ -113,7 +156,7 @@ final class Compositor: NSObject {
     @objc private func resume() {
         guard let link, link.isPaused else { return }
         link.isPaused = false
-        present(at: CACurrentMediaTime() + link.duration, frame: link.duration)
+        if present(at: CACurrentMediaTime() + link.duration, frame: link.duration) { link.isPaused = true }
     }
 
     @objc private func step(_ link: CADisplayLink) {
@@ -123,7 +166,10 @@ final class Compositor: NSObject {
     /// Returns whether there's nothing left to present.
     @discardableResult private func present(at t: CFTimeInterval, frame duration: CFTimeInterval) -> Bool {
         lock.lock()
-        if !flights.isEmpty {
+        let moving = !plan.flights.isEmpty
+        if moving {
+            // The immediate first sample can lead the first display callback.
+            if let lastFrame, t <= lastFrame { lock.unlock(); return false }
             if let lastFrame, t - lastFrame > duration * 1.5 { missed += 1 }
             presented += 1
             lastFrame = t
@@ -132,21 +178,20 @@ final class Compositor: NSObject {
         }
         var batch = moves
         moves = [:]
-        for (id, flight) in flights {
-            guard let window = windows[id], world.monitors.indices.contains(flight.monitor) else { continue }
-            let done = flight.isDone(at: t)
-            let frame = (done ? flight.target : flight.frame(at: t)).roundedToPoints
-            let presentation = WindowServer.Presentation(frame: frame, clip: clips[window] ?? world.monitors[flight.monitor].screen, resizeTo: done ? nil : flight.target.size)
+        plan.sample(at: t) { id, flight, frame, done in
+            guard let window = windows[id], screens.indices.contains(flight.monitor) else { return }
+            let presentation = WindowServer.Presentation(frame: frame, clip: clips[window] ?? screens[flight.monitor], resizeTo: done ? nil : flight.target.size)
             if shown[id] != presentation {
                 batch[window] = presentation
                 shown[id] = presentation
             }
-            if done { flights[id] = nil }
         }
         if !batch.isEmpty { server.submit(batch) }
-        let idle = flights.isEmpty && moves.isEmpty
+        let idle = plan.flights.isEmpty && moves.isEmpty
         var notify = false
-        if !batch.isEmpty {
+        if idle { lastFrame = nil; running = false }
+        if moving || !batch.isEmpty {
+            committedTime = t
             committedIdle = idle
             if !notifying { notifying = true; notify = true }
         }
@@ -154,8 +199,8 @@ final class Compositor: NSObject {
         if notify {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                let idle = self.lock.withLock { self.notifying = false; return self.committedIdle }
-                onCommit(idle)
+                let (time, idle) = self.lock.withLock { self.notifying = false; return (self.committedTime, self.committedIdle) }
+                onCommit(time, idle)
             }
         }
         return idle

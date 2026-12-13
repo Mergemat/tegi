@@ -123,6 +123,7 @@ final class WindowServer {
     private var displayed: [CGWindowID: Presentation] = [:]
     private var families: [CGWindowID: Set<CGWindowID>] = [:]
     private var owned: Set<CGWindowID> = []
+    private var attached: Set<CGWindowID> = []
     private var excluded: Set<CGWindowID> = []
     private var appOwned: Set<CGWindowID> = []
     private var sunk: Set<CGWindowID> = []
@@ -450,7 +451,8 @@ final class WindowServer {
                 }
             }
             for id in roots where clips[id] != nil || appOwned.contains(id) { presentations[id]?.clip = clips[id] }
-            commit(presentations, synchronous: true)
+            let released = reconcileOwnership()
+            commit(presentations, releasing: released, synchronous: true)
         }
     }
 
@@ -476,6 +478,15 @@ final class WindowServer {
         }
     }
 
+    /// Only membership changes require rebuilding the entire family graph.
+    private func reconcileOwnership() -> Set<CGWindowID> {
+        attached = families.values.reduce(into: Set<CGWindowID>()) { $0.formUnion($1) }
+        let retained = attached.union(presentations.keys)
+        let released = owned.subtracting(retained)
+        owned = retained
+        return released
+    }
+
     func release(_ windows: Set<CGWindowID>) {
         guard let driver else { return }
         lock.withLock {
@@ -484,10 +495,8 @@ final class WindowServer {
             excluded.formUnion(windows)
             for id in windows { presentations[id] = nil; families[id] = nil }
             for id in families.keys { families[id]?.subtract(windows) }
-            let retained = Set(presentations.keys).union(families.values.reduce(into: Set<CGWindowID>()) { $0.formUnion($1) })
-            let released = owned.subtracting(retained)
+            let released = reconcileOwnership()
             if !released.isEmpty { driver.submit([:], released, true) }
-            owned.subtract(released)
             for id in released { displayed[id] = nil }
         }
     }
@@ -502,32 +511,30 @@ final class WindowServer {
             presentations = [:]
             displayed = [:]
             families = [:]
+            attached = []
             appOwned = []
             owned = []
         }
     }
 
     /// The caller holds the lock, including across submission and release, so a stopped flight cannot retake a window.
-    private func commit(_ changed: [CGWindowID: Presentation], synchronous: Bool = false) {
+    private func commit(_ changed: [CGWindowID: Presentation], releasing released: Set<CGWindowID> = [],
+                        synchronous: Bool = false) {
         guard let driver else { return }
         var batch = changed
-        for (id, presentation) in changed {
-            guard let bounds = driver.bounds(id) else { continue }
+        for (id, var presentation) in changed {
+            guard let parent = driver.bounds(id) else { continue }
             if appOwned.contains(id) {
-                batch[id]?.frame = bounds
-                batch[id]?.locksBounds = false
-                continue
+                presentation.frame = parent
+                presentation.locksBounds = false
+            } else {
+                let accepted = presentation.resizeTo.map {
+                    abs($0.width - parent.width) <= 1 && abs($0.height - parent.height) <= 1
+                } ?? false
+                if !accepted { presentation.frame.size = parent.size }
             }
-            let native = bounds.size
-            let accepted = presentation.resizeTo.map {
-                abs($0.width - native.width) <= 1 && abs($0.height - native.height) <= 1
-            } ?? false
-            if !accepted { batch[id]?.frame.size = native }
-        }
-        for id in changed.keys {
-            guard let presentation = batch[id] else { continue }
-            guard let children = families[id], !children.isEmpty,
-                  let parent = driver.bounds(id), parent.width > 0, parent.height > 0 else { continue }
+            batch[id] = presentation
+            guard let children = families[id], !children.isEmpty, parent.width > 0, parent.height > 0 else { continue }
             let sx = presentation.frame.width / parent.width, sy = presentation.frame.height / parent.height
             for child in children {
                 guard let frame = driver.bounds(child) else { continue }
@@ -538,15 +545,12 @@ final class WindowServer {
                                             locksBounds: presentation.locksBounds && presentation.frame != parent)
             }
         }
-        let retained = Set(presentations.keys).union(families.values.reduce(into: Set<CGWindowID>()) { $0.formUnion($1) })
-        let released = owned.subtracting(retained)
         guard !batch.isEmpty || !released.isEmpty else { return }
         let start = CACurrentMediaTime()
         driver.submit(batch, released, synchronous)
         for id in released { displayed[id] = nil }
         displayed.merge(batch) { _, new in new }
         let elapsed = (CACurrentMediaTime() - start) * 1000
-        owned = retained
         commits += 1
         commitMS += elapsed
         peakMS = max(peakMS, elapsed)
@@ -558,8 +562,7 @@ final class WindowServer {
         var probe: (CGWindowID, CGPoint)?
         let probeEpoch = lock.withLock { () -> Int in
             guard enabled, refusal == nil else { return epoch }
-            let attached = families.values.reduce(into: Set<CGWindowID>()) { $0.formUnion($1) }
-            let roots = frames.filter { !attached.contains($0.key) && !excluded.contains($0.key) }
+            let roots = attached.isEmpty && excluded.isEmpty ? frames : frames.filter { !attached.contains($0.key) && !excluded.contains($0.key) }
             guard !roots.isEmpty else { return epoch }
             if !checked && !probing {
                 for (id, presentation) in roots {
@@ -570,6 +573,7 @@ final class WindowServer {
                     break
                 }
             }
+            owned.formUnion(roots.keys)
             presentations.merge(roots) { _, new in new }
             commit(roots)
             return epoch

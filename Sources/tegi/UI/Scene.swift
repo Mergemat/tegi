@@ -451,6 +451,7 @@ final class Scene: NSObject {
         guard link == nil else { return }
         anchor = live ? nil : CACurrentMediaTime() - 0.05
         let link = panel.displayLink(target: self, selector: #selector(step))
+        if let screen = panel.screen { link.preferRefreshRate(of: screen) }
         link.add(to: .main, forMode: .common)
         self.link = link
     }

@@ -96,11 +96,12 @@ extension AXUIElement {
     /// `placed`: the window already shows at `frame`'s origin, or is out of sight, because the compositor put it there.
     func setFrame(_ frame: CGRect, resize: Bool, verify: Bool, placed: Bool = false) -> CGSize? {
         var origin = frame.origin, size = frame.size
-        let p = AXValueCreate(.cgPoint, &origin)!, s = AXValueCreate(.cgSize, &size)!
+        let p = AXValueCreate(.cgPoint, &origin)!
         guard resize else {
             set(kAXPositionAttribute, p)
             return nil
         }
+        let s = AXValueCreate(.cgSize, &size)!
         // macOS measures a resize from where the app last heard its window was, and compositor moves never tell it.
         // Telling it the place first lets the size through unclamped, so the app lays out and draws once.
         if !placed { set(kAXSizeAttribute, s) }
@@ -151,13 +152,13 @@ final class AppWorker {
     private var enhancedChecked = -Double.infinity
     private var drains = 0
 
-    init(_ app: NSRunningApplication, onEvent: @escaping (AppWorker, AXUIElement, Event) -> Void) {
+    init(_ app: NSRunningApplication, queue: DispatchQueue? = nil, onEvent: @escaping (AppWorker, AXUIElement, Event) -> Void) {
         pid = app.processIdentifier
         bundleID = app.bundleIdentifier
         name = app.localizedName ?? bundleID ?? "pid \(pid)"
         icon = app.icon
         self.app = AXUIElementCreateApplication(pid)
-        queue = DispatchQueue(label: "tegi.app.\(pid)", qos: .userInteractive)
+        self.queue = queue ?? DispatchQueue(label: "tegi.app.\(pid)", qos: .userInteractive)
         self.onEvent = onEvent
     }
 
@@ -267,10 +268,6 @@ final class AppWorker {
     }
 
     private func drain() {
-        lock.lock()
-        let jobs = pending
-        pending = [:]
-        lock.unlock()
         // While this is on, some apps animate every frame change themselves. Asking costs a round trip to the app,
         // hundreds of milliseconds when it's busy, so not every frame: tools that turn it on don't do so often.
         let now = CACurrentMediaTime()
@@ -281,7 +278,11 @@ final class AppWorker {
                 enhancedOff = true
             }
         }
-        for (id, job) in jobs {
+        // A busy window may take several frames to answer. Fetch each sibling's
+        // newest geometry only when it is its turn, with one write per pass.
+        let ids = lock.withLock { pending.keys.sorted() }
+        for id in ids {
+            guard let job = lock.withLock({ pending.removeValue(forKey: id) }) else { continue }
             let actual: CGSize?
             if job.position {
                 actual = job.window.setFrame(job.frame, resize: job.resize, verify: job.verify, placed: job.placed)

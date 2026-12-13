@@ -417,6 +417,10 @@ public struct World: Equatable {
         return monitors[m].workspaces[monitors[m].active].viewPos(geometry(m, config))
     }
 
+    public func scrollGeometry(monitor m: Int, config: Config) -> Workspace.ScrollGeometry {
+        monitors[m].workspaces[monitors[m].active].scrollGeometry(geometry(m, config))
+    }
+
     public mutating func scrollView(monitor m: Int, to position: Double, config: Config) {
         guard monitors.indices.contains(m) else { return }
         withActive(m, config) { ws, g in ws.scroll(to: position, g) }
@@ -693,7 +697,7 @@ public struct World: Equatable {
 
     public func place(_ frame: CGRect, on m: Int) -> Placement {
         let mon = monitors[m]
-        let others = monitors.indices.filter { $0 != m }.map { monitors[$0].screen }
+        let others = monitors.count == 1 ? [] : monitors.indices.filter { $0 != m }.map { monitors[$0].screen }
         let visible = frame.intersects(mon.screen) && !others.contains { $0.intersects(frame) }
         return Placement(frame: visible ? frame : park(frame.size, area: mon.area, others: others),
                          visible: visible, strip: frame, monitor: m)

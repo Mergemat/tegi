@@ -1,8 +1,8 @@
 import AppKit
 import TegiCore
 
-/// How windows get where the layout puts them. The window manager decides where everything goes; the mode the config
-/// picks moves windows there and says where they show. Neither stands in for the other.
+/// Both engines consume the same layout and flights from MotionController.
+/// Each knows how to present a frame and read back what is actually visible.
 protocol MotionMode: AnyObject {
     /// The screen shows a window where tegi puts it as soon as tegi commits it, not once its app gets there.
     var presents: Bool { get }
@@ -16,7 +16,11 @@ protocol MotionMode: AnyObject {
     /// The way out: windows go back to native geometry and nothing of this mode's stays on screen.
     func stop()
     /// The world or the set of windows changed.
-    func sync()
+    func sync(familiesChanged: Bool, placements: [WindowID: Placement]?)
+    /// Publish static placements together with the moving strip.
+    func batch(_ updates: () -> Void)
+    var drivesFrames: Bool { get }
+    func publish(_ plan: MotionPlan)
 
     /// The layout as this mode can show it.
     func layout(_ placements: [WindowID: Placement]) -> [WindowID: Placement]
@@ -50,6 +54,12 @@ protocol MotionMode: AnyObject {
     /// The mouse is down on this window.
     func pressed(_ id: WindowID) -> Bool
     func smoothness(_ summary: String) -> String
+}
+
+extension MotionMode {
+    func sync(familiesChanged: Bool = false) { sync(familiesChanged: familiesChanged, placements: nil) }
+    func batch(_ updates: () -> Void) { updates() }
+    var drivesFrames: Bool { false }
 }
 
 extension WindowManager {

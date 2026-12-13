@@ -60,7 +60,7 @@ private final class Server: @unchecked Sendable {
                               frame: CGRect(x: 0, y: 0, width: 500, height: 500), title: "test")
         manager.wins[id] = Win(id: id, element: element, worker: worker, info: info, floating: isPopup)
     }
-    manager.direct.update()
+    manager.controller.direct.update()
     return manager
 }
 
@@ -70,22 +70,22 @@ private final class Server: @unchecked Sendable {
     manager.world = World(monitors: [Monitor(id: 1, screen: screen, area: screen)])
     manager.world.insert(1, config: manager.config)
     manager.world.addFloating(2, frame: CGRect(x: 0, y: 0, width: 500, height: 500), config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     server.moveContent(98, to: CGPoint(x: 600, y: 300))
     server.resizeContent(98, to: CGSize(width: 250, height: 200))
     let native = CGRect(x: 600, y: 300, width: 250, height: 200)
-    #expect(manager.direct.heard(2))
-    #expect(manager.direct.presented(2) == native)
+    #expect(manager.controller.direct.heard(2))
+    #expect(manager.controller.direct.presented(2) == native)
     #expect(server.frame(98) == native)
     manager.world.perform(.focusWorkspaceDown, config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     #expect(manager.windowServer.presentation(of: 98)?.clip == .zero)
     server.moveContent(98, to: CGPoint(x: 700, y: 400))
     manager.world.perform(.focusWorkspaceUp, config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     #expect(manager.windowServer.presentation(of: 98)?.clip == screen)
     #expect(server.frame(98) == native.offsetBy(dx: 100, dy: 100))
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
     #expect(manager.windowServer.controlledWindows == 0)
 }
 
@@ -108,8 +108,8 @@ private final class Server: @unchecked Sendable {
 @MainActor @Test func aPresentationFrameIncludesSizeAndVisibility() {
     let server = Server(), manager = manager(server)
     let target = CGRect(x: 50, y: 60, width: 500, height: 500)
-    manager.direct.compositor.place(1, frame: target, clip: .zero)
-    manager.direct.compositor.place(2, frame: CGRect(x: 30, y: 40, width: 500, height: 500), clip: nil)
+    manager.controller.direct.compositor.place(1, frame: target, clip: .zero)
+    manager.controller.direct.compositor.place(2, frame: CGRect(x: 30, y: 40, width: 500, height: 500), clip: nil)
     var seen: [CGWindowID: WindowServer.Presentation] = [:]
     while seen.count < 2, let commit = server.nextCommit() { seen.merge(commit) { _, new in new } }
     #expect(seen[99]?.frame == target)
@@ -120,7 +120,7 @@ private final class Server: @unchecked Sendable {
 @MainActor @Test func aLateAppWriteCannotMoveTheDisplayedWindow() {
     let server = Server(), manager = manager(server)
     let latest = CGRect(x: 300, y: 100, width: 500, height: 500)
-    manager.direct.compositor.place(1, frame: latest, clip: nil)
+    manager.controller.direct.compositor.place(1, frame: latest, clip: nil)
     #expect(server.nextCommit()?[99]?.frame == latest)
     server.moveContent(99, to: CGPoint(x: 100, y: 100))
     manager.generation[1] = 2
@@ -128,34 +128,34 @@ private final class Server: @unchecked Sendable {
     manager.placed(1, generation: 1)
     #expect(server.frame(99) == latest)
     #expect(manager.unlanded.contains(1))
-    manager.direct.compositor.release(1)
+    manager.controller.direct.compositor.release(1)
     #expect(server.frame(99)?.origin == CGPoint(x: 100, y: 100))
 }
 
 @MainActor @Test func handingWindowsBackRestoresNativeGeometryAndReleasesClips() {
     let server = Server(), manager = manager(server)
-    manager.direct.compositor.place(1, frame: CGRect(x: -5000, y: 0, width: 500, height: 500), clip: .zero)
+    manager.controller.direct.compositor.place(1, frame: CGRect(x: -5000, y: 0, width: 500, height: 500), clip: .zero)
     #expect(server.nextCommit()?[99]?.clip == .zero)
-    manager.direct.finish(restoring: [:])
+    manager.controller.direct.finish(restoring: [:])
     #expect(manager.windowServer.controlledWindows == 0)
     #expect(server.frame(99)?.origin == .zero)
 }
 
 @MainActor @Test func aWindowGoneFullScreenIsReleasedFromPresentationControl() {
     let server = Server(), manager = manager(server)
-    manager.direct.compositor.place(1, frame: CGRect(x: 300, y: 100, width: 500, height: 500), clip: nil)
+    manager.controller.direct.compositor.place(1, frame: CGRect(x: 300, y: 100, width: 500, height: 500), clip: nil)
     #expect(server.nextCommit()?[99] != nil)
-    manager.direct.unsynced.insert(1)
+    manager.controller.direct.unsynced.insert(1)
     manager.setFullScreen(manager.wins[1]!, true)
     #expect(manager.windowServer.presentation(of: 99) == nil)
     #expect(server.frame(99)?.origin == .zero)
-    #expect(!manager.direct.unsynced.contains(1))
+    #expect(!manager.controller.direct.unsynced.contains(1))
 }
 
 @MainActor @Test func aBusyOrFixedSizeAppIsNeverStretchedToFillItsTile() throws {
     let server = Server(), manager = manager(server)
     manager.world.monitors = [Monitor(id: 1, screen: CGRect(x: 0, y: 0, width: 1600, height: 1000), area: CGRect(x: 0, y: 0, width: 1600, height: 1000))]
-    manager.direct.update()
+    manager.controller.direct.update()
     let target = CGRect(x: 50, y: 60, width: 800, height: 700)
     let now = CACurrentMediaTime()
     let spring = SpringParams(stiffness: 400)
@@ -169,12 +169,12 @@ private final class Server: @unchecked Sendable {
 @MainActor @Test func onlyTheWindowBeingDraggedCanLeavePresentationControl() {
     let server = Server(), manager = manager(server)
     manager.nativePressed = 1
-    #expect(!manager.direct.yieldToNative(2))
+    #expect(!manager.controller.direct.yieldToNative(2))
     #expect(manager.windowServer.presentation(of: 98) != nil)
-    #expect(manager.direct.yieldToNative(1))
+    #expect(manager.controller.direct.yieldToNative(1))
     #expect(manager.windowServer.presentation(of: 99) == nil)
     #expect(manager.nativeMoving == [1])
-    manager.direct.update()
+    manager.controller.direct.update()
     #expect(manager.windowServer.presentation(of: 99) == nil)
     manager.nativePressed = nil
     manager.nativeDragEnded()
@@ -185,7 +185,7 @@ private final class Server: @unchecked Sendable {
     let server = Server(), manager = manager(server)
     manager.setPaused(true)
     #expect(manager.windowServer.controlledWindows == 0)
-    manager.direct.update()
+    manager.controller.direct.update()
     #expect(manager.windowServer.controlledWindows == 0)
     manager.setPaused(false)
     #expect(manager.windowServer.presentation(of: 99) != nil)
@@ -201,32 +201,32 @@ private final class Server: @unchecked Sendable {
     manager.world = World(monitors: [Monitor(id: 1, screen: screen, area: screen)])
     manager.world.insert(1, config: manager.config)
     manager.world.perform(.setColumnWidth(.setFixed(500)), config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     let refused = CGRect(x: 100, y: 100, width: 800, height: 700)
     manager.motion.stop(1, at: (refused, 0))
-    manager.direct.compositor.place(1, frame: refused, clip: screen)
+    manager.controller.direct.compositor.place(1, frame: refused, clip: screen)
     #expect(server.nextCommit()?[99]?.frame.size == CGSize(width: 500, height: 500))
     manager.relayout()
     let next = try #require(server.nextCommit()?[99])
     #expect(next.frame.size == CGSize(width: 500, height: 500))
     manager.motion.cancel()
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
 }
 
 @MainActor @Test func inactiveWindowsAreClippedBeforeTheirFirstCompositorFrame() {
     let server = Server(), manager = manager(server)
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
     let screen = CGRect(x: 0, y: 0, width: 1600, height: 1000)
     manager.world = World(monitors: [Monitor(id: 1, screen: screen, area: screen)])
     for id in 1...2 { manager.world.insert(id, config: manager.config) }
     manager.world.perform(.moveWindowToWorkspaceDown, config: manager.config)
     manager.world.perform(.focusWorkspaceUp, config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     #expect(manager.windowServer.presentation(of: 99)?.clip == screen)
     #expect(manager.windowServer.presentation(of: 98)?.clip == .zero)
     manager.wins[2]?.floating = true
     manager.world.float(2, config: manager.config)
-    #expect(manager.direct.clip(2) == .zero)
+    #expect(manager.controller.direct.clip(2) == .zero)
 }
 
 @MainActor @Test(arguments: [false, true])
@@ -238,25 +238,25 @@ func workspaceSlidesPrepareIncomingContentWhileKeepingOutgoingWindowsVisible(rev
     for id in 1...2 { manager.world.insert(id, config: manager.config) }
     manager.world.perform(.moveWindowToWorkspaceDown, config: manager.config)
     manager.world.perform(.focusWorkspaceUp, config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     let scene = Scene(area: screen.offsetBy(dx: -20000, dy: -20000), screen: screen,
                       wallpaper: nil, paper: nil, config: manager.config)
-    defer { scene.close(); manager.direct.compositor.endAll() }
+    defer { scene.close(); manager.controller.direct.compositor.endAll() }
     manager.scenes[1] = scene
     scene.show([[], []], at: 0)
     scene.track(0.4)
     manager.world.perform(.focusWorkspaceDown, config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     #expect(manager.windowServer.presentation(of: 99)?.clip == screen)
     #expect(manager.windowServer.presentation(of: 98)?.clip == screen)
     if reverse {
         manager.world.perform(.focusWorkspaceUp, config: manager.config)
-        manager.direct.update()
+        manager.controller.direct.update()
         #expect(manager.windowServer.presentation(of: 99)?.clip == screen)
         #expect(manager.windowServer.presentation(of: 98)?.clip == screen)
     }
     scene.hide()
-    manager.direct.update()
+    manager.controller.direct.update()
     #expect(manager.windowServer.presentation(of: 99)?.clip == (reverse ? screen : .zero))
     #expect(manager.windowServer.presentation(of: 98)?.clip == (reverse ? .zero : screen))
 }
@@ -271,7 +271,7 @@ func workspaceSlidesPrepareIncomingContentWhileKeepingOutgoingWindowsVisible(rev
     manager.shown[1] = (old, 0)
     let scene = Scene(area: screen.offsetBy(dx: -20000, dy: -20000), screen: screen,
                       wallpaper: nil, paper: nil, config: manager.config)
-    defer { scene.close(); manager.direct.compositor.endAll() }
+    defer { scene.close(); manager.controller.direct.compositor.endAll() }
     manager.scenes[1] = scene
     manager.world.perform(.focusWorkspaceDown, config: manager.config)
     manager.followWorkspaces(animate: true)
@@ -283,14 +283,14 @@ func workspaceSlidesPrepareIncomingContentWhileKeepingOutgoingWindowsVisible(rev
     let screen = CGRect(x: 0, y: 0, width: 1600, height: 1000)
     manager.world = World(monitors: [Monitor(id: 1, screen: screen, area: screen)])
     manager.world.insert(1, config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     let params = SpringParams(stiffness: 400)
     _ = manager.motion.move(1, from: CGRect(x: 0, y: 0, width: 500, height: 500),
                             to: CGRect(x: 600, y: 0, width: 500, height: 500), monitor: 0,
                             at: CACurrentMediaTime(), springs: .init(position: params, size: params, slowdown: 1))
     #expect(server.nextCommit()?[99]?.clip == screen)
     manager.world.perform(.focusWorkspaceDown, config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     _ = manager.motion.move(1, from: .zero,
                             to: CGRect(x: 600, y: 0, width: 700, height: 500), monitor: 0,
                             at: CACurrentMediaTime(), springs: .init(position: params, size: params, slowdown: 1))
@@ -303,7 +303,7 @@ func workspaceSlidesPrepareIncomingContentWhileKeepingOutgoingWindowsVisible(rev
     #expect(next != nil)
     #expect(next?.clip == .zero)
     manager.motion.cancel()
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
 }
 
 @MainActor @Test func anAttachedWindowIsControlledAndReportedBeforeAccessibilityDiscoversIt() {
@@ -315,7 +315,7 @@ func workspaceSlidesPrepareIncomingContentWhileKeepingOutgoingWindowsVisible(rev
     #expect(manager.windowServer.presentation(of: 100)?.clip == .zero)
     #expect(reported == 3)
     manager.onChange = {}
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
 }
 
 @MainActor @Test func livePreviewsFollowPresentedGeometryWhenAnAppRefusesItsTileSize() throws {
@@ -323,7 +323,7 @@ func workspaceSlidesPrepareIncomingContentWhileKeepingOutgoingWindowsVisible(rev
     let screen = CGRect(x: 0, y: 0, width: 1600, height: 1000)
     manager.world = World(monitors: [Monitor(id: 1, screen: screen, area: screen)])
     manager.world.insert(1, config: manager.config)
-    manager.direct.update()
+    manager.controller.direct.update()
     let preview = try #require(manager.sceneContent(0, current: true).flatMap { $0 }.first { $0.id == 1 })
     #expect(preview.frame.size == CGSize(width: 500, height: 500))
     let target = CGRect(x: 100, y: 60, width: 800, height: 700)
@@ -334,13 +334,13 @@ func workspaceSlidesPrepareIncomingContentWhileKeepingOutgoingWindowsVisible(rev
     let flying = try #require(manager.sceneContent(0, current: true).flatMap { $0 }.first { $0.id == 1 })
     #expect(flying.frame == presented)
     manager.motion.cancel()
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
 }
 
 @MainActor @Test func aSizeAnswerRefreshesPresentationWithoutAnotherLayoutAction() throws {
     let server = Server(), manager = manager(server)
     let target = CGRect(x: 100, y: 60, width: 800, height: 700)
-    manager.direct.compositor.place(1, frame: target, clip: nil)
+    manager.controller.direct.compositor.place(1, frame: target, clip: nil)
     #expect(server.nextCommit()?[99]?.frame.size == CGSize(width: 500, height: 500))
     manager.generation[1] = 1
     manager.unlanded.insert(1)
@@ -363,7 +363,7 @@ func workspaceSlidesPrepareIncomingContentWhileKeepingOutgoingWindowsVisible(rev
     #expect(manager.cornerRadius(1) == 12)
     #expect(try #require(manager.sceneContent(0).first?.first).radius == 12)
     manager.ring.update([], tabs: [], config: manager.config)
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
 }
 
 @MainActor @Test func aRefusedHeightReflowsTheStackWhileItIsStillMoving() throws {
@@ -384,7 +384,7 @@ func workspaceSlidesPrepareIncomingContentWhileKeepingOutgoingWindowsVisible(rev
     #expect(frames[2]?.frame.minY == frames[1]!.frame.maxY + CGFloat(manager.config.gap))
     #expect(frames[2]?.frame.maxY == 784)
     manager.motion.cancel()
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
 }
 
 @MainActor @Test(arguments: ["paused", "dragging", "fullscreen"])
@@ -404,7 +404,7 @@ func aLateSizeAnswerCannotReflowAWindowOutsideTilingControl(state: String) throw
     manager.sizeAnswered(1, asked: asked, actual: CGSize(width: asked.width, height: 500))
     #expect(manager.world.layout(config: manager.config) == before)
     #expect(manager.world.heightLimit(for: 1) == nil)
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
 }
 
 @MainActor @Test func theFocusOutlineFollowsTheLastServerFrameWithoutAnotherAction() async throws {
@@ -413,9 +413,9 @@ func aLateSizeAnswerCannotReflowAWindowOutsideTilingControl(state: String) throw
     manager.world.setDisplays([display], config: manager.config)
     manager.world.insert(1, config: manager.config)
     manager.focused = 1
-    manager.direct.update()
+    manager.controller.direct.update()
     let initial = CGRect(x: 40, y: 60, width: 500, height: 500)
-    manager.direct.compositor.place(1, frame: initial, clip: display.screen)
+    manager.controller.direct.compositor.place(1, frame: initial, clip: display.screen)
     #expect(server.nextCommit()?[99]?.frame == initial)
     manager.updateRing(at: 0)
     #expect(manager.ring.frame(on: display.id) == initial)
@@ -428,7 +428,7 @@ func aLateSizeAnswerCannotReflowAWindowOutsideTilingControl(state: String) throw
             finished = true
             continuation.resume(returning: true)
         }
-        manager.direct.compositor.place(1, frame: target, clip: display.screen)
+        manager.controller.direct.compositor.place(1, frame: target, clip: display.screen)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             guard !finished else { return }
             finished = true
@@ -438,7 +438,7 @@ func aLateSizeAnswerCannotReflowAWindowOutsideTilingControl(state: String) throw
     #expect(caughtUp)
     #expect(manager.ring.frame(on: display.id) == target)
     manager.onChange = {}
-    manager.direct.compositor.endAll()
+    manager.controller.direct.compositor.endAll()
     manager.ring.update([], tabs: [], config: manager.config)
 }
 
@@ -447,16 +447,16 @@ func aLateSizeAnswerCannotReflowAWindowOutsideTilingControl(state: String) throw
     defer {
         manager.motion.cancel()
         manager.ring.update([], tabs: [], config: manager.config)
-        manager.direct.compositor.endAll()
+        manager.controller.direct.compositor.endAll()
     }
     let screen = CGRect(x: 0, y: 0, width: 1200, height: 800)
     manager.world = World(monitors: [Monitor(id: 1, screen: screen, area: screen)])
     for id in 1...2 { manager.world.insert(id, config: manager.config) }
     manager.world.perform(.focusColumnFirst, config: manager.config)
-    manager.relayout(direct: true)
+    manager.relayout(transition: .immediate)
     var released: Flight?
     let publish = manager.motion.onFlights
-    manager.motion.onFlights = { flights in released = flights[1]; publish(flights) }
+    manager.motion.onFlights = { plan in released = plan.flights[1]; publish(plan) }
     manager.scrolled(.began)
     for step in 1...40 {
         manager.scrolled(.changed(dx: -5, dy: 0, time: 1 + Double(step) / 240))
@@ -475,18 +475,18 @@ func queuedScrollSamplesPublishOnlyTheLatestWholeStrip(released: Bool, samples: 
         manager.swipe = nil
         manager.motion.cancel()
         manager.ring.update([], tabs: [], config: manager.config)
-        manager.direct.compositor.endAll()
+        manager.controller.direct.compositor.endAll()
     }
     manager.config.defaultColumnWidth = 0.8
     let screen = CGRect(x: 0, y: 0, width: 1200, height: 800)
     manager.world = World(monitors: [Monitor(id: 1, screen: screen, area: screen)])
     for id in 1...2 { manager.world.insert(id, config: manager.config) }
     manager.world.perform(.focusColumnFirst, config: manager.config)
-    manager.relayout(direct: true)
+    manager.relayout(transition: .immediate)
     manager.scrolled(.began)
     var plans: [[WindowID: Flight]] = []
     let publish = manager.motion.onFlights
-    manager.motion.onFlights = { flights in plans.append(flights); publish(flights) }
+    manager.motion.onFlights = { plan in plans.append(plan.flights); publish(plan) }
     for step in 1...samples {
         let dx = (step - 1) % 80 < 40 ? -5.0 : 5.0
         manager.scrolled(.changed(dx: dx, dy: 0, time: 1 + Double(step) / 240))
@@ -508,4 +508,90 @@ func queuedScrollSamplesPublishOnlyTheLatestWholeStrip(released: Bool, samples: 
         #expect(manager.swipe == nil)
         #expect(plans.allSatisfy { $0.values.allSatisfy { $0.x.params != .tracking } })
     }
+}
+
+@MainActor @Test func unchangedStripsNeverReacquireWindowsButFamilyChangesDo() {
+    let server = Server(), manager = manager(server)
+    defer { manager.controller.direct.compositor.endAll() }
+    let initial = manager.windowServer.frames
+    for _ in 0..<120 { manager.mode.sync() }
+    #expect(manager.windowServer.frames == initial)
+    server.attach(100, to: 99)
+    manager.familyChanged()
+    #expect(manager.windowServer.frames == initial + 1)
+    #expect(manager.windowServer.controlledIDs.contains(100))
+}
+
+@MainActor @Test func immediatePlacementsCommitTogetherAndKeepOnlyTheLatestFrame() throws {
+    let server = Server(), manager = manager(server)
+    let compositor = manager.controller.direct.compositor
+    defer { compositor.endAll() }
+    let target = CGRect(x: 45, y: 50, width: 500, height: 500)
+    compositor.batch {
+        for offset in 1...120 {
+            compositor.place(1, frame: target.offsetBy(dx: CGFloat(offset), dy: 0), clip: .zero)
+        }
+        compositor.place(1, frame: target, clip: .zero)
+        compositor.place(2, frame: target.offsetBy(dx: 520, dy: 0), clip: .zero)
+    }
+    let batch = try #require(server.nextCommit())
+    #expect(batch[99]?.frame == target)
+    #expect(batch[98]?.frame == target.offsetBy(dx: 520, dy: 0))
+}
+
+@MainActor @Test func aDirectMoveLandsFromTheCompositorsClock() async throws {
+    let server = Server(), manager = manager(server)
+    defer {
+        manager.motion.cancel()
+        manager.controller.direct.compositor.endAll()
+    }
+    let screen = CGRect(x: 0, y: 0, width: 1100, height: 532)
+    manager.world = World(monitors: [Monitor(id: 1, screen: screen, area: screen)])
+    manager.config.focusRingWidth = 0
+    manager.config.defaultColumnWidth = 0.7
+    for id in 1...2 { manager.world.insert(id, config: manager.config) }
+    manager.world.perform(.focusColumnFirst, config: manager.config)
+    manager.relayout(transition: .immediate)
+    _ = try #require(server.nextCommit())
+    manager.world.perform(.focusColumnRight, config: manager.config)
+    manager.relayout()
+    #expect(manager.motion.isMoving)
+    for _ in 0..<100 where manager.motion.isMoving { try await Task.sleep(for: .milliseconds(12)) }
+    #expect(!manager.motion.isMoving)
+    #expect(manager.controller.direct.compositor.frames.presented > 1)
+    #expect(manager.windowServer.presentation(of: 98)?.frame.origin == manager.targets[2]?.strip?.origin)
+}
+
+@MainActor @Test func aTrackingStripKeepsExactTargetsAndInvalidatesWhenTheLayoutChanges() throws {
+    let server = Server(), manager = manager(server)
+    defer {
+        manager.motion.cancel()
+        manager.controller.direct.compositor.endAll()
+    }
+    manager.config.focusRingWidth = 0
+    manager.config.defaultColumnWidth = 0.5
+    let screen = CGRect(x: 0, y: 0, width: 1048, height: 532)
+    manager.world = World(monitors: [Monitor(id: 1, screen: screen, area: screen)])
+    for id in 1...2 { manager.world.insert(id, config: manager.config) }
+    manager.relayout(transition: .immediate)
+    _ = try #require(server.nextCommit())
+    manager.swipe = Swipe(monitor: 0, origin: 0, axis: .horizontal)
+    var reference = manager.world
+    for position in [12.0, 35.25, -100.0, 20.0, -10.0] {
+        reference.scrollView(monitor: 0, to: position, config: manager.config)
+        manager.scrollStrip(monitor: 0, to: position)
+        manager.relayout(transition: .tracking)
+        #expect(manager.world == reference)
+        #expect(manager.targets == reference.layout(config: manager.config))
+        #expect(manager.trackingStrip != nil)
+    }
+    manager.scrollStrip(monitor: 0, to: 1000)
+    manager.relayout(transition: .tracking)
+    let beforeResize = manager.layout()
+    manager.world.perform(.setColumnWidth(.setFixed(640)), config: manager.config)
+    #expect(manager.trackingStrip == nil)
+    #expect(manager.targets == beforeResize)
+    manager.relayout(transition: .tracking)
+    #expect(manager.trackingStrip == nil)
+    #expect(manager.targets == manager.layout())
 }

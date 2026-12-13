@@ -35,11 +35,12 @@ final class Win {
 }
 
 final class WindowManager {
-    var world = World(monitors: [])
-    var config: Config
+    var world = World(monitors: []) { didSet { trackingStrip = nil } }
+    var config: Config { didSet { trackingStrip = nil } }
     let frontmostPID: () -> pid_t?
     var paused = false
     var onChange: () -> Void = {}
+    var onScroll: () -> Void = {}
     var onHotkeyOverlay: () -> Void = {}
     var onSettings: (String?) -> Void = { _ in }
     var onQuit: () -> Void = {}
@@ -85,11 +86,28 @@ final class WindowManager {
     let motion = Motion()
     /// This process's connection, whose Dock grant lasts until tegi quits, however often direct motion is turned on.
     let windowServer: WindowServer
-    private(set) lazy var direct = DirectMotion(self)
-    private(set) lazy var standard = StandardMotion(self)
-    var mode: MotionMode { config.animations.windowServer ? direct : standard }
-    var targets: [WindowID: Placement] = [:]
-    var lastViews: [Double] = []
+    lazy var controller = MotionController(self)
+    var mode: MotionMode { controller.engine }
+    var trackingStrip: TrackingStrip?
+    private var placements: [WindowID: Placement] = [:]
+    var pendingTranslation: (strip: TrackingStrip, offset: Double)?
+    var targets: [WindowID: Placement] {
+        get {
+            // Most drag samples only need the shared spring. Materialize exact parking
+            // and visibility if a client actually asks for the target layout.
+            if let (strip, offset) = pendingTranslation {
+                for (id, frame) in strip.frames {
+                    placements[id] = strip.world.place(frame.offsetBy(dx: offset, dy: 0), on: strip.monitor)
+                }
+                pendingTranslation = nil
+            }
+            return placements
+        }
+        set {
+            pendingTranslation = nil
+            placements = newValue
+        }
+    }
     var homes: [WindowID: Int] = [:]
     var pressed: CFTimeInterval?
     var sentSomething = false
@@ -134,7 +152,7 @@ final class WindowManager {
         self.config = config
         self.windowServer = windowServer
         self.frontmostPID = frontmostPID
-        mode.start()
+        controller.select(direct: config.animations.windowServer)
     }
 
     func start() {
@@ -282,13 +300,8 @@ final class WindowManager {
 
     func update(_ new: Config) {
         let old = config
-        let switching = old.animations.windowServer != new.animations.windowServer
-        if switching { mode.stop() }
+        controller.select(direct: new.animations.windowServer)
         config = new
-        if switching {
-            mode.start()
-            applied = [:]
-        }
         applyConfigToWorld()
         for win in wins.values {
             let app = win.worker.bundleID
@@ -353,101 +366,25 @@ final class WindowManager {
 
     func layout() -> [WindowID: Placement] { mode.layout(world.layout(config: config)) }
 
-    func relayout(measuringFrom start: CFAbsoluteTime? = nil, direct: Bool = false, tracking: Bool = false,
-                  fling: (velocity: Double, monitor: Int)? = nil) {
+    func relayout(measuringFrom start: CFAbsoluteTime? = nil, transition: MotionController.Transition = .animated) {
         guard !paused else { return }
         if let start { pressed = start }
         sentSomething = false
-        defer {
-            if !sentSomething && !motion.isMoving { pressed = nil }
+        if case .tracking = transition, let strip = trackingStrip, controller.track(strip) {
+            onScroll()
+            return
         }
+        trackingStrip = nil
         let placements = layout()
-        let now = max(CACurrentMediaTime(), motion.clock)
-        let animate = !direct && config.animations.on && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let animate = transition.animates && config.animations.on && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         followWorkspaces(animate: animate)
-        let views = world.monitors.indices.map { world.viewPosition(monitor: $0, config: config) }
-        mode.sync()
-        let wereHomes = homes
-        homes = Dictionary(world.monitors.flatMap { $0.workspaces.flatMap { ws in
-            ws.columns.flatMap { $0.tiles.map { ($0.id, ws.id) } } + ws.floaters.map { ($0.id, ws.id) }
-        } }, uniquingKeysWith: { a, _ in a })
-        defer { lastViews = views }
-        motion.batch {
-            for (id, p) in placements {
-                guard let win = wins[id], !win.fullScreen, !nativeMoving.contains(id), grab?.window != id || grab?.resize == true else { continue }
-                // An app places its own menus and popovers: tegi only hides them with their workspace and shows them again.
-                if win.popup, targets[id].map({ $0.visible == p.visible }) ?? p.visible { continue }
-                // A window changing workspace rides the workspace slide's picture, which hides as soon as the slide lands;
-                // flying it across the strip underneath would show it still on its way.
-                let changedWorkspace = wereHomes[id].map { $0 != homes[id] } ?? false
-                var from = motion.current(id, at: now)
-                if let start = mode.start(id, at: now) { from?.frame = start }
-                if animate, !changedWorkspace, let to = p.strip, let from, from.monitor == p.monitor,
-                   let springs = springs(from: from.frame, to: to, monitor: p.monitor, views: views,
-                                         override: tracking ? .tracking : nil) {
-                    let velocity = fling.flatMap { fling -> Double? in
-                        guard fling.monitor == p.monitor else { return nil }
-                        let distance = to.minX - from.frame.minX
-                        // A clipped destination at an edge must not carry the release speed past that edge and back.
-                        let limit = abs(distance) * springs.position.stiffness.squareRoot() / springs.slowdown
-                        return distance * fling.velocity > 0 ? copysign(min(abs(fling.velocity), limit), fling.velocity) : 0
-                    }
-                    if motion.move(id, from: from.frame, to: to, monitor: p.monitor, at: now,
-                                   velocity: velocity, springs: springs) {
-                        mode.flying(id, from: from.frame, to: to)
-                        continue
-                    }
-                }
-                motion.stop(id, at: p.strip.map { ($0, p.monitor) })
-                send(id, mode.rest(id, p))
-            }
-            motion.forget { placements[$0] == nil }
-        }
-        watchWindowOrder()
-        if motion.isMoving {
-            // Prime the next real display frame. Input bursts must not advance the clock by a frame per event.
-            let nextFrame = CACurrentMediaTime() + 1 / Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
-            tick(at: max(now, nextFrame))
-            motion.run { [weak self] t in self?.tick(at: t) }
-        }
-        targets = placements
-        if let start = pressed, mode.presents, sentSomething || motion.isMoving {
+        controller.apply(placements, transition: animate ? transition : .immediate)
+        if !sentSomething && !motion.isMoving { pressed = nil }
+        if let start = pressed, mode.presents {
             pressed = nil
             latency = String(format: "Keypress to first motion: %.1f ms", (CFAbsoluteTimeGetCurrent() - start) * 1000)
         }
-        updateRing(at: now)
         onChange()
-    }
-
-    func springs(from: CGRect, to: CGRect, monitor: Int, views: [Double], override: SpringParams? = nil) -> Motion.Springs? {
-        let a = config.animations
-        let scrolled = lastViews.indices.contains(monitor) && views.indices.contains(monitor)
-            && abs((from.minX + lastViews[monitor]) - (to.minX + views[monitor])) < 1 && from.minY == to.minY
-        guard let position = override ?? a.spring(scrolled ? .horizontalViewMovement : .windowMovement) else { return nil }
-        let resized = from.size != to.size
-        guard let size = resized ? a.spring(.windowResize) : position else { return nil }
-        return Motion.Springs(position: position, size: size, slowdown: a.slowdown)
-    }
-
-    func tick(at now: CFTimeInterval) {
-        guard !paused else { return motion.cancel() }
-        var sceneFrames: [UInt32: [WindowID: CGRect]] = [:]
-        for f in motion.frames(at: now)
-            where world.monitors.indices.contains(f.monitor) {
-            mode.step(f.id, f.frame, monitor: f.monitor, last: f.last)
-            let monitor = world.monitors[f.monitor]
-            if mode.liveScenes, scenes[monitor.id]?.isVisible == true {
-                let shown = mode.presented(f.id) ?? refusals[f.id]?.apply(to: f.frame) ?? f.frame
-                sceneFrames[monitor.id, default: [:]][f.id] = shown.offsetBy(dx: -monitor.area.minX, dy: -monitor.area.minY)
-            }
-        }
-        for (display, frames) in sceneFrames { scenes[display]?.setFrames(frames) }
-        updateRing(at: now)
-        if !motion.isMoving {
-            if let summary = motion.summary() { smoothness = mode.smoothness(summary) }
-            onChange()
-            scheduleWarmup()
-        }
     }
 
     func send(_ id: WindowID, _ frame: CGRect) { send(id: id, frame, verify: true) }
@@ -469,7 +406,7 @@ final class WindowManager {
         unlanded.insert(id)
         win.worker.apply(id, win.element, frame, resize: resize, verify: verify, placed: mode.presents && win.windowID != 0,
                          measured: { [weak self] id, size in
-            guard let self, wins[id] != nil, applied[id]?.size == frame.size else { return }
+            guard let self, generation[id] == gen, wins[id] != nil, applied[id]?.size == frame.size else { return }
             sizeAnswered(id, asked: frame.size, actual: size)
         }, done: { [weak self] in
             guard let self else { return }
@@ -491,7 +428,8 @@ final class WindowManager {
 
     func updateRing(at now: CFTimeInterval) {
         var tabs: [FocusRing.Tabs] = []
-        let rings = world.monitors.enumerated().map { m, mon -> FocusRing.Target in
+        let rings = world.monitors.enumerated().compactMap { m, mon -> FocusRing.Target? in
+            guard mon.workspaces.indices.contains(mon.active) else { return nil }
             let ws = mon.workspaces[mon.active]
             func shown(_ id: WindowID) -> CGRect? { shownFrame(id, at: now) }
             // Not hidden under a picture: hiding a window lands a frame before the picture shows, so they'd blink.
@@ -499,12 +437,12 @@ final class WindowManager {
                 if let frame = shown(col.activeWindow) { tabs.append(.init(display: mon.id, frame: frame, windows: col.windows, active: col.active)) }
             }
             var frame: CGRect?
-            if let id = ws.activeWindow, !ws.columns[ws.active].fullscreen, wins[id]?.fullScreen != true,
+            if config.focusRingWidth > 0, let id = ws.activeWindow, !ws.columns[ws.active].fullscreen, wins[id]?.fullScreen != true,
                !(m == world.focusedMonitor && ws.floatingFocused) {
                 frame = shown(id)
                 // Pictured off screen, a window may not be fully drawn: its corners are measured again the first time
                 // it has the ring on screen.
-                if frame != nil, cornersOnScreen.insert(id).inserted { refreshSnapshots([id], corners: true) }
+                if frame != nil, !motion.isMoving, cornersOnScreen.insert(id).inserted { refreshSnapshots([id], corners: true) }
             }
             return FocusRing.Target(display: mon.id, screen: mon.screen, frame: frame, active: m == world.focusedMonitor,
                                     radius: ws.activeWindow.map(cornerRadius) ?? 0, window: ws.activeWindow.flatMap { wins[$0]?.windowID } ?? 0)
@@ -670,7 +608,10 @@ final class WindowManager {
         if win.floating { return floatingMoved(win, mouseDown: mouseDown) }
         guard grab?.window != id else { return }
         // tegi's own moves echo back every frame; reading each one would double the traffic to the app mid-motion.
-        if !mouseDown, motion.isFlying(id) || unlanded.contains(id) { return putBack(id, worker: worker, el: el) }
+        if !mouseDown, motion.isFlying(id) || unlanded.contains(id) {
+            if strays[id] == nil { putBack(id, worker: worker, el: el) }
+            return
+        }
         worker.read(el) { [weak self] info in
             guard let self, let info, wins[id] != nil else { return }
             if info.fullscreen != win.fullScreen { return setFullScreen(win, info.fullscreen) }
@@ -690,6 +631,7 @@ final class WindowManager {
         strays[id]?.cancel()
         let check = DispatchWorkItem { [weak self] in
             guard let self, wins[id] != nil else { return }
+            strays[id] = nil
             guard !unlanded.contains(id), !motion.isMoving else { return putBack(id, worker: worker, el: el) }
             let gen = generation[id]
             worker.read(el) { [weak self] info in

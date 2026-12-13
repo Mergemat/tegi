@@ -65,3 +65,35 @@ import Testing
         #expect(abs(numeric - s.velocity(at: t)) < 0.05)
     }
 }
+
+@Test func overdampedDurationMatchesTheFirstMillisecondInsideTolerance() {
+    for ratio in [1.0001, 1.2, 2, 4, 10] {
+        for stiffness in [1.0, 800, 100_000] {
+            let p = SpringParams(dampingRatio: ratio, stiffness: stiffness)
+            for (start, speed) in [(100.0, 0.0), (-50, 900), (1, -1_000), (-1, 10_000), (0, 200), (0.00005, 1)] {
+                let spring = Spring(from: start, to: 0, velocity: speed, start: 0, params: p)
+                let tolerance = p.epsilon * max(abs(start), 1)
+                let first = (1...10_000).first { ms in
+                    abs(Spring.oscillate(Double(ms) / 1000, from: start, to: 0, v0: speed, p)) <= tolerance
+                } ?? 10_000
+                #expect(spring.duration == Double(first) / 1000)
+            }
+        }
+    }
+}
+
+@Test func strongDampingKeepsRetargetsFinitePastTheHyperbolicOverflowPoint() {
+    let p = SpringParams(dampingRatio: 10, stiffness: 100_000)
+    let spring = Spring(from: -1200, to: 500, velocity: -120, start: 0, params: p)
+    let t = 0.34
+    let value = spring.value(at: t)
+    let velocity = spring.velocity(at: t)
+    #expect(value > 0 && value < 500)
+    #expect(velocity.isFinite && velocity > 0)
+    let numerical = (spring.value(at: t + 0.000001) - spring.value(at: t - 0.000001)) / 0.000002
+    #expect(abs(velocity - numerical) < 0.001)
+    let reverse = spring.retargeted(to: -1200, at: t)
+    #expect(reverse.value(at: t) == value)
+    #expect(reverse.velocity(at: t) == velocity)
+    #expect(reverse.value(at: t + reverse.duration + 0.001) == -1200)
+}

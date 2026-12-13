@@ -19,6 +19,10 @@ enum IPC {
         private let fd: Int32
         private let out = DispatchQueue(label: "tegi.ipc.out")
         private var subscribers: [Int32] = []
+        // Main never waits on the writer queue, even if a subscriber stops reading.
+        private let lock = NSLock()
+        private var listening = false
+        var hasSubscribers: Bool { lock.withLock { listening } }
 
         init?(handle: @escaping (String) -> String) {
             guard var addr = IPC.address() else { return nil }
@@ -42,7 +46,10 @@ enum IPC {
                     let reply = DispatchQueue.main.sync { handle(request) }
                     IPC.write(client, reply + "\n")
                     if request == "event-stream" && !reply.hasPrefix("error") {
-                        self.out.async { self.subscribers.append(client) }
+                        self.out.async {
+                            self.subscribers.append(client)
+                            self.lock.withLock { self.listening = true }
+                        }
                     } else {
                         close(client)
                     }
@@ -57,6 +64,7 @@ enum IPC {
                     close(c)
                     return true
                 }
+                if self.subscribers.isEmpty { self.lock.withLock { self.listening = false } }
             }
         }
 

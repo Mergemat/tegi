@@ -47,26 +47,71 @@ public struct Spring: Equatable {
         let beta = p.beta, omega0 = p.stiffness.squareRoot()
         guard beta > 0 else { return .infinity }
         if beta <= omega0 + Double(Float.ulpOfOne) { return -log(p.epsilon) / beta }
-        let distance = max(abs(to - from), 1)
-        for ms in 1...10_000 {
-            let t = Double(ms) / 1000
-            if abs(oscillate(t, from: from, to: to, v0: velocity, p) - to) <= p.epsilon * distance { return t }
+        let curve = Overdamped(offset: from - to, velocity: velocity, beta: beta, stiffness: p.stiffness)
+        let tolerance = p.epsilon * max(abs(to - from), 1)
+        // A sum of two decaying exponentials has at most one turning point. Once
+        // it enters the near side of the tolerance band it cannot leave by that
+        // side. If a fast crossing skips the band, search again from the far side.
+        var first = 1
+        for _ in 0..<2 {
+            let offset = curve.offset(Double(first) / 1000)
+            if abs(offset) <= tolerance { break }
+            let sign = offset < 0 ? -1.0 : 1.0
+            // Usually the fast term has died out by landing. Check the two
+            // samples bracketing the slow term's crossing before bisecting.
+            var last = 10_000
+            if sign * curve.a > tolerance {
+                let estimate = log(abs(curve.a) / tolerance) * 1000 / curve.slow
+                let candidate = min(last, max(first + 1, Int(min(estimate, 10_000).rounded(.up))))
+                if sign * curve.offset(Double(candidate - 1) / 1000) > tolerance {
+                    first = candidate
+                    if abs(curve.offset(Double(candidate) / 1000)) <= tolerance { break }
+                } else {
+                    last = candidate - 1
+                }
+            }
+            while first < last {
+                let middle = (first + last) / 2
+                if sign * curve.offset(Double(middle) / 1000) > tolerance {
+                    first = middle + 1
+                } else {
+                    last = middle
+                }
+            }
+            if first == 10_000 { break }
         }
-        return 10
+        return Double(first) / 1000
+    }
+
+    // Express the overdamped solution as two decays. exp(-beta*t) * cosh(w*t)
+    // can become zero times infinity for legal high damping and stiffness.
+    private struct Overdamped {
+        let slow, fast, a, b: Double
+
+        init(offset: Double, velocity: Double, beta: Double, stiffness: Double) {
+            let w = (beta * beta - stiffness).squareRoot()
+            fast = beta + w
+            slow = stiffness / fast
+            b = -(velocity + slow * offset) / (2 * w)
+            a = offset - b
+        }
+
+        func offset(_ t: Double) -> Double { a * exp(-slow * t) + b * exp(-fast * t) }
+        func velocity(_ t: Double) -> Double { -slow * a * exp(-slow * t) - fast * b * exp(-fast * t) }
     }
 
     static func oscillate(_ t: Double, from: Double, to: Double, v0: Double, _ p: SpringParams) -> Double {
         let beta = p.beta, omega0 = p.stiffness.squareRoot(), x0 = from - to
+        if t == 0 { return from }
+        if beta > omega0 + Double(Float.ulpOfOne) {
+            return to + Overdamped(offset: x0, velocity: v0, beta: beta, stiffness: p.stiffness).offset(t)
+        }
         let envelope = exp(-beta * t)
         if abs(beta - omega0) <= Double(Float.ulpOfOne) {
             return to + envelope * (x0 + (beta * x0 + v0) * t)
-        } else if beta < omega0 {
-            let w = (omega0 * omega0 - beta * beta).squareRoot()
-            return to + envelope * (x0 * cos(w * t) + ((beta * x0 + v0) / w) * sin(w * t))
-        } else {
-            let w = (beta * beta - omega0 * omega0).squareRoot()
-            return to + envelope * (x0 * cosh(w * t) + ((beta * x0 + v0) / w) * sinh(w * t))
         }
+        let w = (omega0 * omega0 - beta * beta).squareRoot()
+        return to + envelope * (x0 * cos(w * t) + ((beta * x0 + v0) / w) * sin(w * t))
     }
 
     public func isDone(at t: Double) -> Bool { t - start >= duration }
@@ -80,16 +125,18 @@ public struct Spring: Equatable {
         if isDone(at: t) { return 0 }
         let p = params, s = max(0, t - start) / slowdown, v0 = velocity * slowdown
         let beta = p.beta, omega0 = p.stiffness.squareRoot(), x0 = from - to
+        if s == 0 { return velocity }
+        if beta > omega0 + Double(Float.ulpOfOne) {
+            return Overdamped(offset: x0, velocity: v0, beta: beta, stiffness: p.stiffness).velocity(s) / slowdown
+        }
         let envelope = exp(-beta * s)
         let perScaledSecond: Double
         if abs(beta - omega0) <= Double(Float.ulpOfOne) {
             perScaledSecond = envelope * (v0 - beta * (beta * x0 + v0) * s)
-        } else if beta < omega0 {
+        } else {
             let w = (omega0 * omega0 - beta * beta).squareRoot(), c = (beta * x0 + v0) / w
             perScaledSecond = envelope * (-beta * (x0 * cos(w * s) + c * sin(w * s)) + w * (c * cos(w * s) - x0 * sin(w * s)))
-        } else {
-            let w = (beta * beta - omega0 * omega0).squareRoot(), c = (beta * x0 + v0) / w
-            perScaledSecond = envelope * (-beta * (x0 * cosh(w * s) + c * sinh(w * s)) + w * (c * cosh(w * s) + x0 * sinh(w * s)))
+
         }
         return perScaledSecond / slowdown
     }

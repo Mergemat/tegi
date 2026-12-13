@@ -25,9 +25,10 @@ public struct Flight {
     }
 
     public mutating func retarget(to new: CGRect, at t: Double) {
-        x = x.retargeted(to: new.minX, at: t)
-        y = y.retargeted(to: new.minY, at: t)
-        w = w.retargeted(to: new.width, at: t)
-        h = h.retargeted(to: new.height, at: t)
+        // A horizontal drag must not restart a resize or vertical move on every sample.
+        if x.to != new.minX { x = x.retargeted(to: new.minX, at: t) }
+        if y.to != new.minY { y = y.retargeted(to: new.minY, at: t) }
+        if w.to != new.width { w = w.retargeted(to: new.width, at: t) }
+        if h.to != new.height { h = h.retargeted(to: new.height, at: t) }
     }
 }

@@ -49,6 +49,11 @@ FAST=1 ./scripts/app.sh run  # the same, rebuilt in seconds but less optimized
 swift scripts/social.swift   # redraw the sharing images, og.png and social.png
 ```
 
+Both motion engines use the same layout and spring timeline. During a horizontal drag, windows moving together share one spring until the layout changes. Standard sends the latest frame to each app using Accessibility. Direct presents the strip on the compositor's display clock and reports the final position to each app.
+
+- `TEGI_BENCH_MOTION=1 swift test -c release --filter benchmarkMotion` measures main-thread time to process each new drag position in a simulated strip of 8, 32 or 128 windows. It skips 20 warmup samples and reports the median and 95th percentile over 400 updates. It excludes rendering and app response time.
+- `TEGI_RECORD_MOTION="$PWD/.build/motion-$(date +%s)" swift test --filter recordMotion` records column changes, a continuous drag and rapid reversals in both modes on macOS 15 or later. ScreenCaptureKit captures only the five test windows. The test leaves your running window manager and its settings alone.
+
 Direct mode (Settings → Direct mode, or `window-server-motion on`) controls window presentation and clipping through WindowServer transactions and shows windows live in the overview. Apps keep their native size when they refuse a resize; size animation only scales content after the app accepts the target backing size. Direct mode needs SIP off. [macOS 26 and later support the arm64e helper directly](https://developer.apple.com/forums/thread/706442), so no boot argument is needed. On macOS 14 and 15, the helper also needs the `-arm64e_preview_abi` boot argument. Live windows ask for your password once, to load a small Dock helper that unloads right after granting tegi access, and to let tegi load that exact helper again without asking (`/Library/PrivilegedHelperTools/tegi-dock-loader` and `/etc/sudoers.d/tegi`, both removed when you turn direct motion off). The grant ends when tegi quits. Until the Dock grants access, or if macOS refuses, windows stay where they are and Settings says why. `tegi msg state` includes commit timings.
 
 - `Sources/TegiCore` is the layout model, config parser and springs: plain Swift with no macOS window APIs, so it's what the tests cover.

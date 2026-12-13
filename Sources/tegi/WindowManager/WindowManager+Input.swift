@@ -166,7 +166,7 @@ extension WindowManager {
             }
             world.scrollView(monitor: m, to: origin, config: config)
             swipe = Swipe(monitor: m, origin: origin)
-            relayout(tracking: true)
+            relayout(transition: .tracking)
         case .changed(var dx, var dy, let time):
             guard var s = swipe else { return }
             if s.axis == nil {
@@ -179,7 +179,7 @@ extension WindowManager {
             switch s.axis {
             case .horizontal:
                 s.tracker.push(-dx, at: time)
-                world.scrollView(monitor: s.monitor, to: s.origin + s.tracker.position, config: config)
+                scrollStrip(monitor: s.monitor, to: s.origin + s.tracker.position)
                 queueTrackingLayout()
             case .vertical:
                 s.tracker.push(-dy, at: time)
@@ -215,6 +215,16 @@ extension WindowManager {
         }
     }
 
+    // Only scrolling preserves a prepared strip. All other world changes invalidate it.
+    func scrollStrip(monitor: Int, to position: Double) {
+        guard let strip = trackingStrip, strip.monitor == monitor else {
+            return world.scrollView(monitor: monitor, to: position, config: config)
+        }
+        let active = world.monitors[monitor].active
+        world.monitors[monitor].workspaces[active].viewOffset = strip.geometry.offset(at: position)
+        trackingStrip = strip
+    }
+
     private func queueTrackingLayout() {
         guard !trackingLayoutQueued else { return }
         trackingLayoutQueued = true
@@ -223,7 +233,7 @@ extension WindowManager {
             guard let self else { return }
             trackingLayoutQueued = false
             guard swipe?.axis == .horizontal else { return }
-            relayout(tracking: true)
+            relayout(transition: .tracking)
         }
     }
 
@@ -232,7 +242,7 @@ extension WindowManager {
         let before = world.focusedWindow
         let pos = world.viewPosition(monitor: s.monitor, config: config)
         world.endSwipe(monitor: s.monitor, coastingTo: pos + s.tracker.projectedEnd - s.tracker.position, config: config)
-        relayout(fling: (-s.tracker.velocity, s.monitor))
+        relayout(transition: .fling(velocity: -s.tracker.velocity, monitor: s.monitor))
         if world.focusedWindow != before && !overview { focusModel(layout: false) }
     }
 
@@ -319,7 +329,7 @@ extension WindowManager {
                 if let loc = world.locate(g.window), world.monitors[loc.monitor].workspaces[loc.workspace].columns[loc.column].tiles.count > 1 {
                     world.perform(.setWindowHeight(.setFixed(max(60, g.frame.height + dy))), config: config)
                 }
-                relayout(direct: true)
+                relayout(transition: .immediate)
             }
         } else {
             g.current = g.frame.offsetBy(dx: dx, dy: dy).roundedToPoints
@@ -366,7 +376,7 @@ extension WindowManager {
         defer { e.last = now; g.edge = e; grab = g; moveGrab(to: g.point) }
         guard now - e.since >= 0.1 else { return }
         world.edgeScroll(monitor: e.monitor, by: e.speed * (now - e.last), config: config)
-        relayout(direct: true)
+        relayout(transition: .immediate)
     }
 
     /// A right click while moving a window takes it between the strip and the floating layer, as in niri; the drag goes on.

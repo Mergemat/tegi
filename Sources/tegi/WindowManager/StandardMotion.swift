@@ -14,7 +14,8 @@ final class StandardMotion: MotionMode {
 
     func start() {}
     func stop() {}
-    func sync() {}
+    func sync(familiesChanged: Bool, placements: [WindowID: Placement]?) {}
+    func publish(_ plan: MotionPlan) {}
 
     func layout(_ placements: [WindowID: Placement]) -> [WindowID: Placement] {
         var placements = placements
@@ -57,12 +58,17 @@ final class StandardMotion: MotionMode {
 
     func shown(_ id: WindowID, at now: CFTimeInterval) -> CGRect? {
         if let grabbed = wm.grabbed(id) { return grabbed }
-        guard let frame = wm.laidOut(id, at: now) else { return nil }
-        // App replies and the spring can finish before the final frame reaches the screen.
+        // A slow app can still be visible when the spring has already left the display.
+        // Follow the actual title bar until it disappears, including on a quick reversal.
         if let wid = wm.wins[id]?.windowID, wid != 0 {
-            guard let at = wm.onScreen(wid), wm.world.monitors.contains(where: { $0.screen.intersection(at).width > 40 }) else { return nil }
+            guard wm.motion.isFlying(id) || wm.unlanded.contains(id) || wm.targets[id]?.visible == true,
+                  let at = wm.onScreen(wid), wm.world.monitors.contains(where: {
+                      let visible = $0.screen.intersection(at)
+                      return visible.width > 40 && visible.height > 1
+                  }) else { return nil }
             return at
         }
+        guard let frame = wm.laidOut(id, at: now) else { return nil }
         return wm.refusals[id]?.apply(to: frame) ?? frame
     }
 

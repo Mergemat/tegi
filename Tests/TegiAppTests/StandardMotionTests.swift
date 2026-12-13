@@ -89,3 +89,33 @@ import TegiCore
     manager.world.perform(.focusWindowUp, config: manager.config)
     #expect(manager.layout()[1]?.visible == true)
 }
+
+@MainActor @Test func aBurstOfRetargetsPrimesStandardMotionOnlyOnce() throws {
+    let (window, manager, native) = try standardWindow()
+    defer { manager.motion.cancel(); window.close() }
+    manager.motion.stop(1, at: (native, 0))
+    manager.applied[1] = native
+    manager.verified.insert(1)
+    manager.world.perform(.setColumnWidth(.setFixed(700)), config: manager.config)
+    manager.relayout()
+    let first = manager.motion.clock
+    for width in 701...820 {
+        manager.world.perform(.setColumnWidth(.setFixed(Double(width))), config: manager.config)
+        manager.relayout()
+    }
+    #expect(first > 0)
+    #expect(manager.motion.clock == first)
+    #expect(manager.motion.current(1, at: first + 2)?.frame.width == 820)
+}
+
+@MainActor @Test func theRingFollowsASlowAppUntilItActuallyLeavesTheScreen() throws {
+    let (window, manager, native) = try standardWindow()
+    defer { window.close() }
+    let target = native.offsetBy(dx: -1000, dy: 0)
+    manager.targets[1] = manager.world.place(target, on: 0)
+    manager.motion.stop(1, at: (target, 0))
+    manager.unlanded.insert(1)
+    #expect(manager.shownFrame(1, at: 0) == native)
+    manager.unlanded.remove(1)
+    #expect(manager.shownFrame(1, at: 0) == nil)
+}

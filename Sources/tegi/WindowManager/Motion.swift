@@ -9,41 +9,60 @@ final class Motion: NSObject {
         var slowdown: Double
     }
 
-    private var flights: [WindowID: Flight] = [:]
+    private var plan = MotionPlan()
     private var batching = false
     /// Each change to what's flying, for the compositor to present. Flights that land aren't announced: it lands them
     /// itself, on the same springs.
-    var onFlights: ([WindowID: Flight]) -> Void = { _ in }
+    var onFlights: (MotionPlan) -> Void = { _ in }
     private var resting: [WindowID: (frame: CGRect, monitor: Int)] = [:]
     private var link: CADisplayLink?
     private var onFrame: (CFTimeInterval) -> Void = { _ in }
     private var stats: (ticks: Int, start: Double, windows: [WindowID: (app: String, sent: Int, landed: Int)])?
 
-    var isMoving: Bool { !flights.isEmpty }
+    var isMoving: Bool { !plan.flights.isEmpty }
     /// The latest time a frame was shown for; the display link runs ahead of the clock, and a press between
     /// two frames mustn't send windows back to where they were a frame ago.
     private(set) var clock: CFTimeInterval = 0
 
-    func isFlying(_ id: WindowID) -> Bool { flights[id] != nil }
+    func isFlying(_ id: WindowID) -> Bool { plan.flights[id] != nil }
 
     /// A strip moves as a unit; the compositor must not see only half its windows retargeted.
     func batch(_ updates: () -> Void) {
+        plan.ungroup()
         let wasBatching = batching
         batching = true
         defer { batching = wasBatching; publish() }
         updates()
     }
 
-    private func publish() { if !batching { onFlights(flights) } }
+    private func publish() {
+        guard !batching else { return }
+        if plan.flights.isEmpty {
+            stats = nil
+            stopLink()
+        }
+        onFlights(plan)
+    }
 
     func current(_ id: WindowID, at t: Double) -> (frame: CGRect, monitor: Int)? {
-        if let f = flights[id] { return (f.frame(at: t), f.monitor) }
-        return resting[id]
+        plan.current(id, at: t) ?? resting[id]
+    }
+
+    func group(monitor: Int, count: Int) -> Bool { plan.group(monitor: monitor, count: count) }
+
+    func track(_ offset: Double, at time: Double) -> Bool {
+        guard plan.translation != nil else { return false }
+        if plan.translation?.to != offset {
+            plan.track(offset, at: time)
+            publish()
+        }
+        return true
     }
 
     func move(_ id: WindowID, from: CGRect, to: CGRect, monitor: Int, at t: Double, velocity: Double? = nil,
               springs: Springs) -> Bool {
-        if var f = flights[id] {
+        plan.ungroup()
+        if var f = plan.flights[id] {
             if f.target != to { f.retarget(to: to, at: t) }
             // Fingers taking over a window still on its way, or letting it go, bring their own spring.
             if f.x.params != springs.position {
@@ -54,12 +73,12 @@ final class Motion: NSObject {
                 f.x = Spring(from: f.x.value(at: t), to: to.minX, velocity: velocity, start: t,
                              params: springs.position, slowdown: f.x.slowdown)
             }
-            flights[id] = f
+            plan.flights[id] = f
             publish()
             return true
         }
         guard from != to else { return false }
-        flights[id] = Flight(from: from, to: to, monitor: monitor, velocity: velocity, at: t,
+        plan.flights[id] = Flight(from: from, to: to, monitor: monitor, velocity: velocity, at: t,
                              position: springs.position, size: springs.size, slowdown: springs.slowdown)
         resting[id] = nil
         if stats == nil { stats = (0, t, [:]) }
@@ -70,38 +89,38 @@ final class Motion: NSObject {
     func republish() { publish() }
 
     func stop(_ id: WindowID, at rest: (CGRect, Int)?) {
-        if flights.removeValue(forKey: id) != nil { publish() }
+        plan.ungroup()
+        if plan.flights.removeValue(forKey: id) != nil { publish() }
         resting[id] = rest
     }
 
     func forget(where gone: (WindowID) -> Bool) {
-        let before = flights.count
-        for id in flights.keys where gone(id) { flights[id] = nil }
+        plan.ungroup()
+        let before = plan.flights.count
+        for id in plan.flights.keys where gone(id) { plan.flights[id] = nil }
         for id in resting.keys where gone(id) { resting[id] = nil }
-        if flights.count != before { publish() }
+        if plan.flights.count != before { publish() }
     }
 
     func cancel() {
-        for (id, f) in flights { resting[id] = (f.target, f.monitor) }
-        flights = [:]
+        plan.ungroup()
+        for (id, f) in plan.flights { resting[id] = (f.target, f.monitor) }
+        plan.flights = [:]
         publish()
-        stopLink()
     }
 
-    func frames(at t: Double) -> [(id: WindowID, frame: CGRect, monitor: Int, last: Bool)] {
+    func frames(at t: Double, landingsOnly: Bool = false) -> [(id: WindowID, frame: CGRect, monitor: Int, last: Bool)] {
         var out: [(WindowID, CGRect, Int, Bool)] = []
+        guard t >= clock, t > clock || stats?.ticks == 0 else { return out }
+        out.reserveCapacity(landingsOnly ? 0 : plan.flights.count)
+        if stats?.ticks == 0 { stats?.start = t }
         stats?.ticks += 1
-        clock = max(clock, t)
-        for (id, f) in flights {
-            let done = f.isDone(at: t)
-            let frame = (done ? f.target : f.frame(at: t)).roundedToPoints
+        clock = t
+        plan.sample(at: t, landingsOnly: landingsOnly) { id, f, frame, done in
             out.append((id, frame, f.monitor, done))
-            if done {
-                flights[id] = nil
-                resting[id] = (frame, f.monitor)
-            }
+            if done { resting[id] = (frame, f.monitor) }
         }
-        if flights.isEmpty { stopLink() }
+        if plan.flights.isEmpty { stopLink() }
         return out
     }
 
@@ -109,13 +128,33 @@ final class Motion: NSObject {
         self.onFrame = onFrame
         guard link == nil, let screen = NSScreen.main else { return }
         let link = screen.displayLink(target: self, selector: #selector(step))
+        link.preferRefreshRate(of: screen)
         link.add(to: .main, forMode: .common)
         self.link = link
+        // Prime only an idle display link. Retargeting between vsyncs must never emit
+        // an extra AX frame or push the timeline ahead of the next display callback.
+        onFrame(max(clock, CACurrentMediaTime() + 1 / Double(max(1, screen.maximumFramesPerSecond))))
     }
 
-    @objc private func step(_ link: CADisplayLink) { onFrame(link.targetTimestamp) }
+    @objc private func step(_ link: CADisplayLink) {
+        let time = link.targetTimestamp
+        guard time > clock else { return }
+        // AX moves siblings one at a time. Starting right at refresh can split a strip
+        // across two frames. Keep the first response immediate and shift subsequent
+        // writes inside the interval, sampling the original display timestamp.
+        let delay = min(0.002, max(0, time - link.timestamp) / 4)
+        scheduleFrame(at: time, after: delay)
+    }
 
-    private func stopLink() {
+    func scheduleFrame(at time: CFTimeInterval, after delay: CFTimeInterval) {
+        guard let link else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.link === link, time > clock else { return }
+            onFrame(time)
+        }
+    }
+
+    func stopLink() {
         link?.invalidate()
         link = nil
     }
@@ -133,16 +172,25 @@ final class Motion: NSObject {
     func summary() -> String? {
         guard let s = stats else { return nil }
         stats = nil
-        let elapsed = CACurrentMediaTime() - s.start
+        let elapsed = clock - s.start
+        guard s.ticks > 1, elapsed > 0 else { return nil }
+        let cadence = String(format: "Motion at %.0f Hz", Double(s.ticks - 1) / elapsed)
         let kept = s.windows.values.filter { $0.sent >= 5 }.map { (app: $0.app, share: Double($0.landed) / Double($0.sent)) }
-        guard elapsed > 0, let slowest = kept.min(by: { $0.share < $1.share }) else { return nil }
-        return String(format: "Motion at %.0f Hz; %@ kept up with %.0f%% of frames",
-                      Double(s.ticks) / elapsed, slowest.app, min(1, slowest.share) * 100)
+        guard let slowest = kept.min(by: { $0.share < $1.share }) else { return cadence }
+        return String(format: "%@ · %@ kept up with %.0f%% of frames", cadence, slowest.app, min(1, slowest.share) * 100)
     }
 }
 
 extension CGRect {
     var roundedToPoints: CGRect {
         CGRect(x: minX.rounded(), y: minY.rounded(), width: width.rounded(), height: height.rounded())
+    }
+}
+
+extension CADisplayLink {
+    func preferRefreshRate(of screen: NSScreen) {
+        let hz = Float(screen.maximumFramesPerSecond)
+        guard hz > 0 else { return }
+        preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
     }
 }
