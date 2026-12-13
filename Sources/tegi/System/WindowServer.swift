@@ -242,23 +242,35 @@ final class WindowServer {
     /// Whether sudo lets tegi's loader run without a password. The way out is turning the mode off.
     static var remembered: Bool { FileManager.default.fileExists(atPath: rule) }
 
-    /// What macOS must allow for the Dock helper to work, as yabai's needs, so no password is asked in vain.
+    /// Check the Dock helper's requirements before asking for a password.
     static var unmet: String? {
         typealias Get = @convention(c) (UnsafeMutablePointer<UInt32>) -> Int32
         var config: UInt32 = 0
         if let get = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "csr_get_active_config") { _ = unsafeBitCast(get, to: Get.self)(&config) }
+        return unmet(config: config, macOSMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                     bootArguments: bootArguments)
+    }
+
+    static func unmet(config: UInt32, macOSMajor: Int, bootArguments: () -> String) -> String? {
+        var needs: [String] = []
         // Unrestricted filesystem and task_for_pid.
-        guard config & 0x6 == 0x6 else { return "it needs System Integrity Protection off" }
-        // The helper is arm64e, as Dock is, and macOS runs no one else's arm64e code without one of these.
+        if config & 0x6 != 0x6 { needs.append("System Integrity Protection off") }
+        // macOS 26 added native support for third-party arm64e executables.
+        if macOSMajor < 26 {
+            let args = bootArguments().split(whereSeparator: \.isWhitespace)
+            if !args.contains("-arm64e_preview_abi") && !args.contains("amfi_get_out_of_my_way=1") {
+                needs.append("the -arm64e_preview_abi boot argument")
+            }
+        }
+        return needs.isEmpty ? nil : "it needs " + needs.joined(separator: " and ")
+    }
+
+    private static func bootArguments() -> String {
         var size = 0
         sysctlbyname("kern.bootargs", nil, &size, nil, 0)
         var args = [CChar](repeating: 0, count: size + 1)
         sysctlbyname("kern.bootargs", &args, &size, nil, 0)
-        let boot = String(cString: args)
-        guard boot.contains("-arm64e_preview_abi") || boot.contains("amfi_get_out_of_my_way=1") else {
-            return "it needs the -arm64e_preview_abi boot argument"
-        }
-        return nil
+        return String(cString: args)
     }
 
     /// One password prompt: install the loader where only root can write, grant now, and have sudo remember it so

@@ -3,6 +3,28 @@ import QuartzCore
 import Testing
 @testable import tegi
 
+@Test(arguments: [26, 27])
+func directModeNeedsNoBootArgumentOnModernMacOS(major: Int) {
+    func unexpectedRead() -> String {
+        Issue.record("macOS 26 and later should never read boot arguments")
+        return ""
+    }
+    #expect(WindowServer.unmet(config: 0x6, macOSMajor: major, bootArguments: unexpectedRead) == nil)
+    #expect(WindowServer.unmet(config: 0, macOSMajor: major, bootArguments: unexpectedRead) ==
+            "it needs System Integrity Protection off")
+}
+
+@Test(arguments: [14, 15])
+func directModeListsAllMissingRequirementsOnOlderMacOS(major: Int) {
+    func unmet(_ config: UInt32, _ args: String) -> String? {
+        WindowServer.unmet(config: config, macOSMajor: major) { args }
+    }
+    #expect(unmet(0, "") == "it needs System Integrity Protection off and the -arm64e_preview_abi boot argument")
+    #expect(unmet(0x6, "") == "it needs the -arm64e_preview_abi boot argument")
+    #expect(unmet(0x6, "-v -arm64e_preview_abi") == nil)
+    #expect(unmet(0x6, "-arm64e_preview_abi_extra") != nil)
+}
+
 private final class Server {
     var positions: [UInt32: CGPoint] = [1: .zero, 2: .zero]
     var commits = 0
